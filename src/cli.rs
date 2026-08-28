@@ -9,17 +9,21 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 
-use chrono::Utc;
-use clap::{Parser, Subcommand, ValueEnum};
+use chrono::{DateTime, Utc};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::app::{App, ScanOutcome};
 use crate::config::AppConfig;
 use crate::errors::{AurynError, Result};
 use crate::export;
 use crate::format;
-use crate::models::Session;
+use crate::models::{ProviderKind, Session};
 use crate::paths;
 use crate::search::Filter;
+use crate::summary::group::{DateField, GroupBy};
+use crate::summary::period::{self, Range};
+use crate::summary::render::Format as SummaryRenderFormat;
+use crate::summary::{self, Detail};
 
 /// Top-level CLI definition.
 #[derive(Debug, Parser)]
@@ -41,6 +45,8 @@ pub enum CommandKind {
         /// Emit machine-readable JSON instead of a table.
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        selection: SelectionArgs,
     },
     /// Filter sessions by free-text query over metadata and content.
     Filter {
@@ -48,12 +54,16 @@ pub enum CommandKind {
         query: String,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        selection: SelectionArgs,
     },
     /// Search sessions; an alias for `filter`.
     Search {
         query: String,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        selection: SelectionArgs,
     },
     /// Resume a session using the provider's native CLI. The id must include its
     /// provider prefix, in the form provider:session_id.
@@ -70,6 +80,27 @@ pub enum CommandKind {
         /// Output format.
         #[arg(long, value_enum, default_value_t = ExportFormat::Md)]
         format: ExportFormat,
+        /// Write to this file instead of standard output.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Summarize the work in discovered sessions, grouped by period, project,
+    /// repository, or provider.
+    Summarize {
+        #[command(flatten)]
+        selection: SelectionArgs,
+        /// What each bucket represents.
+        #[arg(long = "group-by", value_enum, default_value_t = GroupByArg::Day)]
+        group_by: GroupByArg,
+        /// Which timestamp places a session in time.
+        #[arg(long, value_enum, default_value_t = DateFieldArg::LastUsed)]
+        by: DateFieldArg,
+        /// How much per-session detail to include.
+        #[arg(long, value_enum, default_value_t = DetailArg::Sessions)]
+        detail: DetailArg,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = SummaryFormat::Text)]
+        format: SummaryFormat,
         /// Write to this file instead of standard output.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -101,6 +132,164 @@ impl From<ExportFormat> for export::Format {
     }
 }
 
+/// Flags that select which sessions a command operates on.
+///
+/// Shared by `list`, `filter`, and `summarize` so the three agree on what a
+/// date range or a project restriction means. Parsing the date strings needs
+/// the current time and the local offset, so it happens in [`SelectionArgs::resolve`]
+/// rather than at parse time.
+#[derive(Debug, Clone, Default, Args)]
+pub struct SelectionArgs {
+    /// Only sessions active on or after this point. Accepts a calendar date
+    /// (2026-08-01), an RFC 3339 timestamp, `today`, `yesterday`, or a lookback
+    /// like 7d, 2w, or 3m.
+    #[arg(long)]
+    pub since: Option<String>,
+    /// Only sessions active before this point. A named day is inclusive, so
+    /// `--until 2026-08-28` covers all of August 28.
+    #[arg(long)]
+    pub until: Option<String>,
+    /// A lookback window (7d, 2w, 3m), counting the current unit. Use `all` for
+    /// no window. Ignored when `--since` or `--until` is given.
+    #[arg(long)]
+    pub last: Option<String>,
+    /// Only sessions whose project directory is at or beneath this path.
+    #[arg(long)]
+    pub project: Option<PathBuf>,
+    /// Only sessions from this provider.
+    #[arg(long, value_parser = parse_provider)]
+    pub provider: Option<ProviderKind>,
+}
+
+impl SelectionArgs {
+    /// Builds the session filter and the resolved window these flags describe.
+    ///
+    /// `default_last` supplies a lookback when the user named no window at all.
+    /// `summarize` passes one so a bare invocation reports a useful week;
+    /// `list` passes `None`, because listing everything is its whole job.
+    pub fn resolve(
+        &self,
+        now: DateTime<Utc>,
+        offset: chrono::FixedOffset,
+        default_last: Option<&str>,
+    ) -> Result<(Filter, Range)> {
+        let last = self.last.as_deref().or(default_last);
+        let range = period::resolve_range(
+            self.since.as_deref(),
+            self.until.as_deref(),
+            last,
+            now,
+            offset,
+        )?;
+
+        let mut filter = Filter::none();
+        if let Some(provider) = self.provider {
+            filter = filter.with_provider(provider);
+        }
+        if let Some(project) = &self.project {
+            filter = filter.with_project(project.clone());
+        }
+        if let Some(since) = range.since {
+            filter = filter.with_since(since);
+        }
+        if let Some(until) = range.until {
+            filter = filter.with_until(until);
+        }
+        Ok((filter, range))
+    }
+}
+
+/// Parses a `--provider` value, reusing the provider name aliases.
+fn parse_provider(raw: &str) -> std::result::Result<ProviderKind, String> {
+    raw.parse()
+}
+
+/// Grouping dimension for `auryn summarize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum GroupByArg {
+    Day,
+    Week,
+    Month,
+    Project,
+    Repo,
+    Provider,
+    None,
+}
+
+impl From<GroupByArg> for GroupBy {
+    fn from(value: GroupByArg) -> Self {
+        match value {
+            GroupByArg::Day => GroupBy::Day,
+            GroupByArg::Week => GroupBy::Week,
+            GroupByArg::Month => GroupBy::Month,
+            GroupByArg::Project => GroupBy::Project,
+            GroupByArg::Repo => GroupBy::Repo,
+            GroupByArg::Provider => GroupBy::Provider,
+            GroupByArg::None => GroupBy::None,
+        }
+    }
+}
+
+/// Which timestamp places a session in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DateFieldArg {
+    /// When the session was last active.
+    LastUsed,
+    /// When the session started.
+    Began,
+}
+
+impl From<DateFieldArg> for DateField {
+    fn from(value: DateFieldArg) -> Self {
+        match value {
+            DateFieldArg::LastUsed => DateField::LastUsed,
+            DateFieldArg::Began => DateField::Began,
+        }
+    }
+}
+
+/// How much per-session detail a summary carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DetailArg {
+    /// Bucket totals only.
+    Counts,
+    /// Bucket totals plus the sessions in each.
+    Sessions,
+    /// As `sessions`, plus a one-line gist per session.
+    Full,
+}
+
+impl From<DetailArg> for Detail {
+    fn from(value: DetailArg) -> Self {
+        match value {
+            DetailArg::Counts => Detail::Counts,
+            DetailArg::Sessions => Detail::Sessions,
+            DetailArg::Full => Detail::Full,
+        }
+    }
+}
+
+/// Output format for `auryn summarize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SummaryFormat {
+    /// Aligned plain text.
+    Text,
+    /// Markdown.
+    Md,
+    /// Machine-readable JSON.
+    Json,
+}
+
+impl From<SummaryFormat> for SummaryRenderFormat {
+    fn from(value: SummaryFormat) -> Self {
+        match value {
+            SummaryFormat::Text => SummaryRenderFormat::Text,
+            SummaryFormat::Md => SummaryRenderFormat::Markdown,
+            SummaryFormat::Json => SummaryRenderFormat::Json,
+        }
+    }
+}
+
 /// `auryn config` actions.
 #[derive(Debug, Subcommand)]
 pub enum ConfigAction {
@@ -120,15 +309,31 @@ pub fn run() -> Result<i32> {
     let cli = Cli::parse();
     match cli.command {
         None => run_tui(),
-        Some(CommandKind::List { json }) => cmd_list(json),
-        Some(CommandKind::Filter { query, json }) => cmd_filter(&query, json),
-        Some(CommandKind::Search { query, json }) => cmd_filter(&query, json),
+        Some(CommandKind::List { json, selection }) => cmd_list(json, &selection),
+        Some(CommandKind::Filter {
+            query,
+            json,
+            selection,
+        }) => cmd_filter(&query, json, &selection),
+        Some(CommandKind::Search {
+            query,
+            json,
+            selection,
+        }) => cmd_filter(&query, json, &selection),
         Some(CommandKind::Resume { session_id }) => cmd_resume(&session_id),
         Some(CommandKind::Export {
             session_id,
             format,
             out,
         }) => cmd_export(&session_id, format, out.as_deref()),
+        Some(CommandKind::Summarize {
+            selection,
+            group_by,
+            by,
+            detail,
+            format,
+            out,
+        }) => cmd_summarize(&selection, group_by, by, detail, format, out.as_deref()),
         Some(CommandKind::Doctor) => cmd_doctor(),
         Some(CommandKind::Config { action }) => cmd_config(action),
     }
@@ -145,16 +350,18 @@ fn run_tui() -> Result<i32> {
     }
 }
 
-fn cmd_list(json: bool) -> Result<i32> {
+fn cmd_list(json: bool, selection: &SelectionArgs) -> Result<i32> {
     let app = App::load()?;
-    let outcome = app.scan_all();
+    // No default window: listing everything is what `list` is for.
+    let (filter, _) = selection.resolve(Utc::now(), period::local_offset(), None)?;
+    let outcome = app.scan_filtered(&filter);
     emit_sessions(&outcome, json)
 }
 
-fn cmd_filter(query: &str, json: bool) -> Result<i32> {
+fn cmd_filter(query: &str, json: bool, selection: &SelectionArgs) -> Result<i32> {
     let app = App::load()?;
-    let filter = Filter::none().with_text(query);
-    let outcome = app.scan_filtered(&filter);
+    let (filter, _) = selection.resolve(Utc::now(), period::local_offset(), None)?;
+    let outcome = app.scan_filtered(&filter.with_text(query));
     emit_sessions(&outcome, json)
 }
 
@@ -177,10 +384,58 @@ fn cmd_export(
     let transcript = app.transcript(session_id)?;
     let rendered = transcript.render(format.into())?;
 
+    emit_document(&rendered, out, &format!("Exported {session_id}"))
+}
+
+/// Default reporting window when `auryn summarize` is given no range at all.
+const DEFAULT_SUMMARY_WINDOW: &str = "7d";
+
+/// Groups the selected sessions into a work summary and renders it.
+///
+/// The local UTC offset is resolved once here and threaded down, so every
+/// bucket boundary and every rendered date agree on the same local day.
+fn cmd_summarize(
+    selection: &SelectionArgs,
+    group_by: GroupByArg,
+    by: DateFieldArg,
+    detail: DetailArg,
+    format: SummaryFormat,
+    out: Option<&std::path::Path>,
+) -> Result<i32> {
+    let app = App::load()?;
+    let offset = period::local_offset();
+    let (filter, range) = selection.resolve(Utc::now(), offset, Some(DEFAULT_SUMMARY_WINDOW))?;
+    let outcome = app.scan_filtered(&filter);
+
+    // A provider that failed to scan becomes a warning inside the report, so a
+    // partial result is visibly partial rather than a quietly smaller number.
+    let warnings = outcome
+        .errors
+        .iter()
+        .map(|(provider, err)| format!("provider {provider} failed to scan: {err}"))
+        .collect();
+
+    let options = summary::Options {
+        group_by: group_by.into(),
+        by: by.into(),
+        detail: detail.into(),
+        range,
+        offset,
+    };
+    let report = summary::build(&outcome.sessions, warnings, &options);
+    let rendered = report.render(format.into(), offset)?;
+    emit_document(&rendered, out, "Wrote summary")
+}
+
+/// Writes a rendered document to a file or to standard output.
+///
+/// Writing to stdout treats a closed downstream pipe as a clean exit, so these
+/// read-only subcommands compose with `head` and friends.
+fn emit_document(rendered: &str, out: Option<&std::path::Path>, label: &str) -> Result<i32> {
     match out {
         Some(path) => {
             std::fs::write(path, rendered)?;
-            eprintln!("Exported {session_id} to {}", path.display());
+            eprintln!("{label} to {}", path.display());
         }
         None => {
             let stdout = std::io::stdout();
@@ -228,6 +483,22 @@ fn cmd_doctor() -> Result<i32> {
 
     let outcome = app.scan_all();
     println!("  sessions found: {}", outcome.sessions.len());
+
+    // A recent-activity count, which also surfaces that `summarize` exists.
+    let offset = period::local_offset();
+    if let Ok(range) = period::resolve_range(None, None, Some("7d"), Utc::now(), offset) {
+        let mut recent = Filter::none();
+        if let Some(since) = range.since {
+            recent = recent.with_since(since);
+        }
+        let count = outcome
+            .sessions
+            .iter()
+            .filter(|s| recent.matches(s))
+            .count();
+        println!("  active last 7 days: {count} (see 'auryn summarize')");
+    }
+
     for (provider, err) in &outcome.errors {
         println!("  scan error [{provider}]: {err}");
     }
@@ -412,7 +683,7 @@ mod tests {
         let cli = Cli::try_parse_from(["auryn", "list", "--json"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(CommandKind::List { json: true })
+            Some(CommandKind::List { json: true, .. })
         ));
     }
 
@@ -420,12 +691,148 @@ mod tests {
     fn cli_parses_filter_query() {
         let cli = Cli::try_parse_from(["auryn", "filter", "open tasks"]).unwrap();
         match cli.command {
-            Some(CommandKind::Filter { query, json }) => {
+            Some(CommandKind::Filter { query, json, .. }) => {
                 assert_eq!(query, "open tasks");
                 assert!(!json);
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_parses_summarize_defaults() {
+        let cli = Cli::try_parse_from(["auryn", "summarize"]).unwrap();
+        match cli.command {
+            Some(CommandKind::Summarize {
+                selection,
+                group_by,
+                by,
+                detail,
+                format,
+                out,
+            }) => {
+                assert_eq!(group_by, GroupByArg::Day);
+                assert_eq!(by, DateFieldArg::LastUsed);
+                assert_eq!(detail, DetailArg::Sessions);
+                assert_eq!(format, SummaryFormat::Text);
+                assert!(out.is_none());
+                // No window is named; the handler supplies the default.
+                assert!(selection.since.is_none());
+                assert!(selection.last.is_none());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_every_summarize_flag() {
+        let cli = Cli::try_parse_from([
+            "auryn",
+            "summarize",
+            "--since",
+            "2026-08-01",
+            "--until",
+            "2026-08-28",
+            "--group-by",
+            "week",
+            "--by",
+            "began",
+            "--detail",
+            "full",
+            "--format",
+            "json",
+            "--project",
+            "/home/dev/alpha",
+            "--provider",
+            "claude",
+            "--out",
+            "report.json",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(CommandKind::Summarize {
+                selection,
+                group_by,
+                by,
+                detail,
+                format,
+                out,
+            }) => {
+                assert_eq!(selection.since.as_deref(), Some("2026-08-01"));
+                assert_eq!(selection.until.as_deref(), Some("2026-08-28"));
+                assert_eq!(selection.project, Some(PathBuf::from("/home/dev/alpha")));
+                assert_eq!(selection.provider, Some(ProviderKind::Claude));
+                assert_eq!(group_by, GroupByArg::Week);
+                assert_eq!(by, DateFieldArg::Began);
+                assert_eq!(detail, DetailArg::Full);
+                assert_eq!(format, SummaryFormat::Json);
+                assert_eq!(out, Some(PathBuf::from("report.json")));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn summarize_rejects_unknown_enum_values() {
+        assert!(Cli::try_parse_from(["auryn", "summarize", "--group-by", "sideways"]).is_err());
+        assert!(Cli::try_parse_from(["auryn", "summarize", "--format", "pdf"]).is_err());
+        assert!(Cli::try_parse_from(["auryn", "summarize", "--provider", "aider"]).is_err());
+    }
+
+    #[test]
+    fn selection_flags_are_shared_with_list_and_filter() {
+        let cli = Cli::try_parse_from(["auryn", "list", "--last", "7d"]).unwrap();
+        match cli.command {
+            Some(CommandKind::List { selection, .. }) => {
+                assert_eq!(selection.last.as_deref(), Some("7d"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn selection_resolves_into_a_filter_and_range() {
+        use chrono::{FixedOffset, TimeZone};
+        let offset = FixedOffset::east_opt(-8 * 3600).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 8, 26, 18, 0, 0).unwrap();
+        let selection = SelectionArgs {
+            since: Some("2026-08-01".to_string()),
+            provider: Some(ProviderKind::Claude),
+            ..SelectionArgs::default()
+        };
+        let (filter, range) = selection.resolve(now, offset, None).unwrap();
+        assert_eq!(range.since, filter.since);
+        assert!(range.since.is_some());
+        assert_eq!(filter.provider, Some(ProviderKind::Claude));
+    }
+
+    #[test]
+    fn a_default_window_applies_only_when_no_range_is_named() {
+        use chrono::{FixedOffset, TimeZone};
+        let offset = FixedOffset::east_opt(-8 * 3600).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 8, 26, 18, 0, 0).unwrap();
+
+        // Nothing named: the default window applies.
+        let (_, defaulted) = SelectionArgs::default()
+            .resolve(now, offset, Some("7d"))
+            .unwrap();
+        assert!(defaulted.since.is_some());
+
+        // `list` passes no default, so it still sees everything.
+        let (_, unbounded) = SelectionArgs::default().resolve(now, offset, None).unwrap();
+        assert_eq!(unbounded, Range::default());
+    }
+
+    #[test]
+    fn an_invalid_date_is_an_error_not_a_silent_default() {
+        use chrono::{FixedOffset, TimeZone};
+        let offset = FixedOffset::east_opt(-8 * 3600).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 8, 26, 18, 0, 0).unwrap();
+        let selection = SelectionArgs {
+            since: Some("not-a-date".to_string()),
+            ..SelectionArgs::default()
+        };
+        assert!(selection.resolve(now, offset, None).is_err());
     }
 
     #[test]

@@ -39,6 +39,11 @@ pub struct TuiState {
     status: Option<String>,
     show_help: bool,
     show_details: bool,
+    /// Pre-rendered summary overlay text, or `None` when it is closed. The
+    /// report is rendered once when opened, so scrolling costs nothing.
+    summary: Option<String>,
+    /// Summary overlay scroll offset, tracked separately from the preview's.
+    summary_scroll: u16,
 }
 
 impl TuiState {
@@ -55,6 +60,8 @@ impl TuiState {
             status: None,
             show_help: false,
             show_details: false,
+            summary: None,
+            summary_scroll: 0,
         };
         state.recompute_visible();
         state
@@ -107,6 +114,15 @@ impl TuiState {
 
     pub fn show_details(&self) -> bool {
         self.show_details
+    }
+
+    /// The rendered summary overlay, if it is open.
+    pub fn summary(&self) -> Option<&str> {
+        self.summary.as_deref()
+    }
+
+    pub fn summary_scroll(&self) -> u16 {
+        self.summary_scroll
     }
 
     pub fn preview_scroll(&self) -> u16 {
@@ -265,6 +281,34 @@ impl TuiState {
         let was_open = self.show_help;
         self.show_help = false;
         was_open
+    }
+
+    /// Opens the summary overlay with already-rendered text, scrolled to the top.
+    pub fn set_summary(&mut self, rendered: impl Into<String>) {
+        self.summary = Some(rendered.into());
+        self.summary_scroll = 0;
+    }
+
+    /// Closes the summary overlay; returns whether it was open.
+    pub fn dismiss_summary(&mut self) -> bool {
+        self.summary_scroll = 0;
+        self.summary.take().is_some()
+    }
+
+    /// Scrolls the summary overlay down by `lines`.
+    pub fn scroll_summary_down(&mut self, lines: u16) {
+        // Bounded by the line count so scrolling cannot run past the end.
+        let max = self
+            .summary
+            .as_deref()
+            .map(|text| text.lines().count().saturating_sub(1) as u16)
+            .unwrap_or(0);
+        self.summary_scroll = self.summary_scroll.saturating_add(lines).min(max);
+    }
+
+    /// Scrolls the summary overlay up by `lines`.
+    pub fn scroll_summary_up(&mut self, lines: u16) {
+        self.summary_scroll = self.summary_scroll.saturating_sub(lines);
     }
 
     /// Toggles the expanded session-details view in the preview pane.

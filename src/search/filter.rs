@@ -1,13 +1,19 @@
 //! Composable session filtering and ranking.
 //!
-//! A [`Filter`] combines an optional free-text query with an optional provider
-//! restriction. Text matching is case-insensitive and term-wise conjunctive:
-//! each term must match either the session metadata (name, provider, project
-//! path) *fuzzily* or the conversation content as a *substring* (see
+//! A [`Filter`] combines an optional free-text query with three hard gates: a
+//! provider restriction, a date range, and a project path. The gates are
+//! applied before scoring, so they narrow the candidate set without disturbing
+//! how matches rank. Text matching is case-insensitive and term-wise
+//! conjunctive: each term must match either the session metadata (name,
+//! provider, project path) *fuzzily* or the conversation content as a
+//! *substring* (see
 //! [`crate::search::score`]). Matches are ranked best-first by summed score, so
 //! title hits surface above content-only hits. With no text query, results keep
 //! their incoming order (recency).
 
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
 use fuzzy_matcher::skim::SkimMatcherV2;
 
 use crate::models::{ProviderKind, Session};
@@ -20,6 +26,14 @@ pub struct Filter {
     pub text: Option<String>,
     /// Restrict to a single provider; `None` matches all providers.
     pub provider: Option<ProviderKind>,
+    /// Inclusive lower bound on when a session was last active.
+    pub since: Option<DateTime<Utc>>,
+    /// Exclusive upper bound on when a session was last active, so adjacent
+    /// ranges (a day, a week) tile without double-counting a session.
+    pub until: Option<DateTime<Utc>>,
+    /// Restrict to sessions whose project path lies at or beneath this
+    /// directory; `None` matches every project.
+    pub project: Option<PathBuf>,
 }
 
 impl Filter {
@@ -45,9 +59,31 @@ impl Filter {
         self
     }
 
+    /// Returns a filter that excludes sessions last active before `since`.
+    pub fn with_since(mut self, since: DateTime<Utc>) -> Self {
+        self.since = Some(since);
+        self
+    }
+
+    /// Returns a filter that excludes sessions last active at or after `until`.
+    pub fn with_until(mut self, until: DateTime<Utc>) -> Self {
+        self.until = Some(until);
+        self
+    }
+
+    /// Returns a filter restricted to one project directory and its children.
+    pub fn with_project(mut self, project: impl Into<PathBuf>) -> Self {
+        self.project = Some(project.into());
+        self
+    }
+
     /// True when no constraints are active.
     pub fn is_empty(&self) -> bool {
-        self.text.is_none() && self.provider.is_none()
+        self.text.is_none()
+            && self.provider.is_none()
+            && self.since.is_none()
+            && self.until.is_none()
+            && self.project.is_none()
     }
 
     /// Tests a single session against this filter.
@@ -56,12 +92,15 @@ impl Filter {
     }
 
     /// Scores a session against this filter, or `None` if it does not match.
-    /// The provider restriction is a hard gate; the text query contributes the
-    /// fuzzy score used for ranking.
+    /// The provider, date, and project restrictions are hard gates; only the
+    /// text query contributes the fuzzy score used for ranking.
     fn score(&self, session: &Session, matcher: &SkimMatcherV2) -> Option<i64> {
         if let Some(provider) = self.provider
             && session.provider != provider
         {
+            return None;
+        }
+        if !self.matches_dates(session) || !self.matches_project(session) {
             return None;
         }
         match &self.text {
@@ -72,6 +111,48 @@ impl Filter {
                 query,
                 matcher,
             ),
+        }
+    }
+
+    /// Tests a session against the date range. A session is placed in time by
+    /// when it was last used, falling back to when it began. One with neither
+    /// date cannot be placed at all, so it fails an active range rather than
+    /// being silently swept into it; with no range set, it passes.
+    fn matches_dates(&self, session: &Session) -> bool {
+        if self.since.is_none() && self.until.is_none() {
+            return true;
+        }
+        let Some(when) = session.date_last_used.or(session.date_began) else {
+            return false;
+        };
+        if let Some(since) = self.since
+            && when < since
+        {
+            return false;
+        }
+        if let Some(until) = self.until
+            && when >= until
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Tests a session against the project gate. Both paths are canonicalized
+    /// so that `.`, a relative path, or a symlinked home all resolve to the
+    /// same directory. Canonicalization reads the filesystem and fails for a
+    /// project that has since been moved or deleted; rather than drop such a
+    /// session, the comparison falls back to the paths as written.
+    fn matches_project(&self, session: &Session) -> bool {
+        let Some(root) = &self.project else {
+            return true;
+        };
+        let Some(path) = &session.project_path else {
+            return false;
+        };
+        match (std::fs::canonicalize(root), std::fs::canonicalize(path)) {
+            (Ok(root), Ok(path)) => is_within(&root, &path),
+            _ => is_within(root, path),
         }
     }
 
@@ -98,6 +179,12 @@ impl Filter {
             .map(|i| slots[i].take().expect("each index taken once"))
             .collect()
     }
+}
+
+/// True when `path` is `root` itself or lies beneath it. Comparison is by whole
+/// path component, so `/p/auryn` does not match a sibling `/p/auryn-old`.
+fn is_within(root: &Path, path: &Path) -> bool {
+    path.starts_with(root)
 }
 
 /// Builds the metadata blob (name, provider, project path) matched fuzzily.
@@ -128,6 +215,24 @@ mod tests {
     use super::*;
     use crate::models::{MessagePreview, Role};
     use std::path::PathBuf;
+
+    /// Builds a session with an explicit last-used timestamp, for date tests.
+    fn dated(
+        name: &str,
+        last_used: Option<DateTime<Utc>>,
+        began: Option<DateTime<Utc>>,
+    ) -> Session {
+        let mut s = session(name, ProviderKind::Claude, None, &[]);
+        s.date_last_used = last_used;
+        s.date_began = began;
+        s
+    }
+
+    /// A UTC timestamp, for readable date-gate tests.
+    fn utc(y: i32, m: u32, d: u32, h: u32) -> DateTime<Utc> {
+        use chrono::TimeZone;
+        Utc.with_ymd_and_hms(y, m, d, h, 0, 0).unwrap()
+    }
 
     fn session(
         name: &str,
@@ -264,5 +369,135 @@ mod tests {
         let s = session("Drupal Graph", ProviderKind::Claude, None, &[]);
         // "drpl" is a subsequence of "drupal".
         assert!(Filter::none().with_text("drpl").matches(&s));
+    }
+
+    // --- Date gate ----------------------------------------------------------
+
+    #[test]
+    fn since_is_inclusive_and_until_is_exclusive() {
+        let boundary = utc(2026, 8, 10, 12);
+        let s = dated("X", Some(boundary), None);
+        // A session exactly at `since` is inside the range.
+        assert!(Filter::none().with_since(boundary).matches(&s));
+        // A session exactly at `until` is outside it, so adjacent ranges tile
+        // without counting the same session twice.
+        assert!(!Filter::none().with_until(boundary).matches(&s));
+    }
+
+    #[test]
+    fn date_gate_excludes_sessions_outside_the_range() {
+        let s = dated("X", Some(utc(2026, 8, 10, 12)), None);
+        let inside = Filter::none()
+            .with_since(utc(2026, 8, 1, 0))
+            .with_until(utc(2026, 8, 15, 0));
+        let before = Filter::none().with_since(utc(2026, 8, 11, 0));
+        let after = Filter::none().with_until(utc(2026, 8, 10, 0));
+        assert!(inside.matches(&s));
+        assert!(!before.matches(&s));
+        assert!(!after.matches(&s));
+    }
+
+    #[test]
+    fn date_gate_falls_back_to_date_began() {
+        // No last-used date, so the session is placed by when it began.
+        let s = dated("X", None, Some(utc(2026, 8, 10, 12)));
+        assert!(Filter::none().with_since(utc(2026, 8, 1, 0)).matches(&s));
+        assert!(!Filter::none().with_since(utc(2026, 8, 11, 0)).matches(&s));
+    }
+
+    #[test]
+    fn undated_sessions_fail_an_active_range_but_pass_without_one() {
+        let s = dated("X", None, None);
+        // It cannot be placed in time, so it is not swept into a range.
+        assert!(!Filter::none().with_since(utc(2026, 8, 1, 0)).matches(&s));
+        assert!(!Filter::none().with_until(utc(2026, 8, 1, 0)).matches(&s));
+        // With no range set it is unaffected.
+        assert!(Filter::none().matches(&s));
+    }
+
+    // --- Project gate -------------------------------------------------------
+
+    #[test]
+    fn project_gate_matches_the_directory_and_its_children() {
+        let exact = session("A", ProviderKind::Claude, Some("/home/dev/alpha"), &[]);
+        let child = session(
+            "B",
+            ProviderKind::Claude,
+            Some("/home/dev/alpha/crates/core"),
+            &[],
+        );
+        let filter = Filter::none().with_project("/home/dev/alpha");
+        assert!(filter.matches(&exact));
+        assert!(filter.matches(&child));
+    }
+
+    #[test]
+    fn project_gate_compares_whole_components_not_string_prefixes() {
+        // A sibling whose name merely starts with the root's name must not
+        // match; `/home/dev/alpha` is not a prefix of `/home/dev/alpha-old`.
+        let sibling = session("X", ProviderKind::Claude, Some("/home/dev/alpha-old"), &[]);
+        assert!(
+            !Filter::none()
+                .with_project("/home/dev/alpha")
+                .matches(&sibling)
+        );
+    }
+
+    #[test]
+    fn project_gate_excludes_sessions_with_no_project_path() {
+        let s = session("X", ProviderKind::Claude, None, &[]);
+        assert!(!Filter::none().with_project("/home/dev/alpha").matches(&s));
+    }
+
+    #[test]
+    fn project_gate_falls_back_to_lexical_compare_for_missing_directories() {
+        // Neither path exists on disk, so canonicalization fails and the
+        // comparison uses the paths as written rather than dropping the session.
+        let s = session(
+            "X",
+            ProviderKind::Claude,
+            Some("/nonexistent-auryn-test/alpha/sub"),
+            &[],
+        );
+        let filter = Filter::none().with_project("/nonexistent-auryn-test/alpha");
+        assert!(filter.matches(&s));
+    }
+
+    #[test]
+    fn project_gate_resolves_relative_paths_through_canonicalization() {
+        // `.` and the absolute cwd name the same directory.
+        let cwd = std::env::current_dir().unwrap();
+        let s = session("X", ProviderKind::Claude, Some(cwd.to_str().unwrap()), &[]);
+        assert!(Filter::none().with_project(".").matches(&s));
+    }
+
+    // --- Composition --------------------------------------------------------
+
+    #[test]
+    fn is_empty_accounts_for_every_gate() {
+        assert!(Filter::none().is_empty());
+        assert!(!Filter::none().with_since(utc(2026, 8, 1, 0)).is_empty());
+        assert!(!Filter::none().with_until(utc(2026, 8, 1, 0)).is_empty());
+        assert!(!Filter::none().with_project("/home/dev").is_empty());
+    }
+
+    #[test]
+    fn gates_narrow_without_disturbing_text_ranking() {
+        // Both sessions match the query, but only one is in range; the ranking
+        // among survivors is unchanged.
+        let mut strong = session("recursive plan", ProviderKind::Claude, None, &[]);
+        strong.date_last_used = Some(utc(2026, 8, 10, 12));
+        let mut weak = session("rich electric cursive", ProviderKind::Claude, None, &[]);
+        weak.date_last_used = Some(utc(2026, 8, 10, 12));
+        let mut stale = session("recursive notes", ProviderKind::Claude, None, &[]);
+        stale.date_last_used = Some(utc(2026, 1, 1, 12));
+
+        let result = Filter::none()
+            .with_text("recursive")
+            .with_since(utc(2026, 8, 1, 0))
+            .apply(vec![weak, stale, strong]);
+
+        let names: Vec<_> = result.iter().map(|s| s.session_name.as_str()).collect();
+        assert_eq!(names, ["recursive plan", "rich electric cursive"]);
     }
 }

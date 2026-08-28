@@ -12,7 +12,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Identifies which AI coding tool a session originated from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// The ordering derived here is declaration order, which is the support order
+/// [`ProviderKind::all`] documents. It exists so that anything grouping by
+/// provider has a stable tie-break rather than an arbitrary one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
     Claude,

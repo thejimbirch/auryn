@@ -9,6 +9,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use super::commands::{self, ParsedCommand};
 use super::state::{Mode, TuiState};
+use crate::summary::group::GroupBy;
 
 /// Lines the preview pane scrolls per page-scroll keystroke.
 const PREVIEW_PAGE: u16 = 5;
@@ -24,6 +25,10 @@ pub enum Action {
     Resume(String),
     /// Rescan providers and refresh the session list.
     Refresh,
+    /// Build a summary of the visible sessions along this dimension. The loop
+    /// owns this because rendering needs the local offset and the summary
+    /// module, neither of which belongs in key handling.
+    Summarize(GroupBy),
 }
 
 /// Handles a single key event, mutating `state` and returning an [`Action`].
@@ -39,10 +44,34 @@ pub fn handle_key(state: &mut TuiState, key: KeyEvent) -> Action {
         return Action::None;
     }
 
+    // The summary overlay scrolls, so it cannot close on any key the way help
+    // does; it takes a dedicated key set and swallows the rest.
+    if state.summary().is_some() {
+        return handle_summary(state, key);
+    }
+
     match state.mode() {
         Mode::Normal => handle_normal(state, key),
         Mode::Command => handle_command(state, key),
     }
+}
+
+/// Handles a key while the summary overlay is open.
+fn handle_summary(state: &mut TuiState, key: KeyEvent) -> Action {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('s') | KeyCode::Char('S') => {
+            state.dismiss_summary();
+        }
+        KeyCode::Char('d') if ctrl => state.scroll_summary_down(PREVIEW_PAGE),
+        KeyCode::Char('u') if ctrl => state.scroll_summary_up(PREVIEW_PAGE),
+        KeyCode::PageDown => state.scroll_summary_down(PREVIEW_PAGE),
+        KeyCode::PageUp => state.scroll_summary_up(PREVIEW_PAGE),
+        KeyCode::Down | KeyCode::Char('j') => state.scroll_summary_down(1),
+        KeyCode::Up | KeyCode::Char('k') => state.scroll_summary_up(1),
+        _ => {}
+    }
+    Action::None
 }
 
 fn handle_normal(state: &mut TuiState, key: KeyEvent) -> Action {
@@ -78,6 +107,7 @@ fn handle_normal(state: &mut TuiState, key: KeyEvent) -> Action {
             state.toggle_details();
             Action::None
         }
+        KeyCode::Char('s') | KeyCode::Char('S') => Action::Summarize(GroupBy::default()),
         KeyCode::Char('?') => {
             state.toggle_help();
             Action::None
@@ -164,6 +194,7 @@ fn apply_command(state: &mut TuiState, parsed: ParsedCommand) -> Action {
             Action::None
         }
         ParsedCommand::Refresh => Action::Refresh,
+        ParsedCommand::Summarize(group_by) => Action::Summarize(group_by),
         ParsedCommand::Empty => Action::None,
         ParsedCommand::Invalid(message) => {
             state.set_status(message);
@@ -268,6 +299,66 @@ mod tests {
         handle_key(&mut state, key(KeyCode::Esc));
         assert_eq!(state.mode(), Mode::Normal);
         assert_eq!(state.visible_count(), 2);
+    }
+
+    #[test]
+    fn s_requests_a_summary_and_the_overlay_takes_over_the_keyboard() {
+        let mut state = sample();
+        assert!(matches!(
+            handle_key(&mut state, key(KeyCode::Char('s'))),
+            Action::Summarize(GroupBy::Day)
+        ));
+
+        // The loop is what renders it, so simulate that before testing keys.
+        state.set_summary("line 1\nline 2\nline 3\nline 4");
+        assert!(state.summary().is_some());
+
+        // Keys that would act on the list are swallowed while it is open: `r`
+        // must not trigger a rescan behind the overlay.
+        assert!(matches!(
+            handle_key(&mut state, key(KeyCode::Char('r'))),
+            Action::None
+        ));
+        assert!(state.summary().is_some());
+
+        // It scrolls rather than closing on any key.
+        handle_key(&mut state, key(KeyCode::Char('j')));
+        assert_eq!(state.summary_scroll(), 1);
+        handle_key(&mut state, key(KeyCode::Char('k')));
+        assert_eq!(state.summary_scroll(), 0);
+
+        // Esc closes it, and the list responds again afterwards.
+        handle_key(&mut state, key(KeyCode::Esc));
+        assert!(state.summary().is_none());
+        assert!(matches!(
+            handle_key(&mut state, key(KeyCode::Char('r'))),
+            Action::Refresh
+        ));
+    }
+
+    #[test]
+    fn escape_closes_the_summary_instead_of_quitting() {
+        let mut state = sample();
+        state.set_summary("a summary");
+        // Esc would normally quit; with the overlay open it just closes it.
+        assert!(matches!(
+            handle_key(&mut state, key(KeyCode::Esc)),
+            Action::None
+        ));
+        assert!(state.summary().is_none());
+    }
+
+    #[test]
+    fn summarize_command_carries_its_grouping() {
+        let mut state = sample();
+        handle_key(&mut state, key(KeyCode::Char('/')));
+        for c in "summarize project".chars() {
+            handle_key(&mut state, key(KeyCode::Char(c)));
+        }
+        assert!(matches!(
+            handle_key(&mut state, key(KeyCode::Enter)),
+            Action::Summarize(GroupBy::Project)
+        ));
     }
 
     #[test]

@@ -1,0 +1,12 @@
+{
+  "id": "summary-week-1",
+  "name": "Parser Refactor",
+  "project_path": "/home/dev/projects/alpha",
+  "date_began": "2026-08-10T12:00:00Z",
+  "date_last_used": "2026-08-10T12:00:00Z",
+  "message_count": 10,
+  "messages": [
+    { "role": "user", "content": "Refactor the parser", "timestamp": "2026-08-10T12:00:00Z" },
+    { "role": "assistant", "content": "Done, split into three passes.", "timestamp": "2026-08-10T12:00:30Z" }
+  ]
+}

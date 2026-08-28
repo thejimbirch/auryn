@@ -19,6 +19,10 @@ use ratatui::crossterm::event as term_event;
 
 use crate::app::App;
 use crate::errors::Result;
+use crate::summary::group::{DateField, GroupBy};
+use crate::summary::period::{self, Range};
+use crate::summary::render::Format;
+use crate::summary::{self, Detail};
 use event::Action;
 use state::TuiState;
 
@@ -39,6 +43,29 @@ pub fn run(app: &App) -> Result<Option<Command>> {
     let result = run_loop(&mut terminal, app, &mut state);
     ratatui::restore();
     result
+}
+
+/// Builds and renders a summary of exactly the sessions currently on screen.
+///
+/// The visible set already reflects the active filter, so `/provider claude`
+/// followed by `s` summarizes just that provider. No extra date window is
+/// applied: an overlay that silently counted fewer sessions than the list
+/// behind it would be more confusing than useful.
+fn summarize_visible(state: &TuiState, group_by: GroupBy) -> String {
+    let offset = period::local_offset();
+    let sessions: Vec<_> = state.visible_sessions().cloned().collect();
+    let options = summary::Options {
+        group_by,
+        by: DateField::LastUsed,
+        detail: Detail::Sessions,
+        range: Range::default(),
+        offset,
+    };
+    let report = summary::build(&sessions, Vec::new(), &options);
+    report
+        .render(Format::Text, offset)
+        // Text rendering is infallible; only JSON can fail to serialize.
+        .unwrap_or_else(|err| format!("Could not render the summary: {err}"))
 }
 
 /// The redraw-and-handle loop. Returns the resume command, or `None`.
@@ -64,6 +91,9 @@ fn run_loop(
                     let outcome = app.scan_all();
                     state.set_sessions(outcome.sessions);
                     state.set_status("Refreshed session index");
+                }
+                Action::Summarize(group_by) => {
+                    state.set_summary(summarize_visible(state, group_by));
                 }
                 Action::None => {}
             }

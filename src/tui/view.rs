@@ -58,9 +58,28 @@ pub fn render(frame: &mut Frame, state: &TuiState) {
     render_status(frame, chunks[2], state);
     render_footer(frame, chunks[3]);
 
+    // The summary sits above the list but below help, so `?` always answers.
+    if let Some(summary) = state.summary() {
+        render_summary(frame, summary, state.summary_scroll());
+    }
     if state.show_help() {
         render_help(frame);
     }
+}
+
+/// Draws the summary overlay: pre-rendered report text in a scrollable pane.
+fn render_summary(frame: &mut Frame, summary: &str, scroll: u16) {
+    let area = centered_rect(80, 80, frame.area());
+    let lines: Vec<Line> = summary.lines().map(|l| Line::from(l.to_string())).collect();
+    let popup = Paragraph::new(Text::from(lines))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Summary  (j/k or PgUp/PgDn scroll, Esc closes) "),
+        )
+        .scroll((scroll, 0));
+    frame.render_widget(Clear, area);
+    frame.render_widget(popup, area);
 }
 
 fn render_table(frame: &mut Frame, area: Rect, state: &TuiState) {
@@ -216,7 +235,7 @@ fn render_status(frame: &mut Frame, area: Rect, state: &TuiState) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect) {
-    let hint = "Enter Resume   / Filter   P Provider   PgUp/PgDn Page   R Refresh   D Details   ? Help   Q Quit";
+    let hint = "Enter Resume   / Filter   P Provider   S Summary   R Refresh   D Details   ? Help   Q Quit";
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             hint,
@@ -347,6 +366,32 @@ mod tests {
         let text = render_to_string(&state);
         assert!(text.contains("project"));
         assert!(text.contains("/home/dev/projects/alpha"));
+    }
+
+    #[test]
+    fn summary_overlay_renders_its_text_and_scroll_hint() {
+        let mut state = TuiState::new(vec![session()]);
+        state.set_summary("Work summary\nRange:   all time\nGrouped: by day");
+        let rendered = render_to_string(&state);
+        assert!(rendered.contains("Summary"), "{rendered}");
+        assert!(rendered.contains("Work summary"), "{rendered}");
+        assert!(rendered.contains("Esc closes"), "{rendered}");
+    }
+
+    #[test]
+    fn the_summary_overlay_is_absent_until_it_is_opened() {
+        let state = TuiState::new(vec![session()]);
+        let rendered = render_to_string(&state);
+        assert!(!rendered.contains("Work summary"), "{rendered}");
+    }
+
+    #[test]
+    fn help_lists_the_summarize_command() {
+        let mut state = TuiState::new(vec![session()]);
+        state.toggle_help();
+        let rendered = render_to_string(&state);
+        // The registry drives the overlay, so a new command needs no view change.
+        assert!(rendered.contains("/summarize"), "{rendered}");
     }
 
     #[test]

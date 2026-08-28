@@ -1,0 +1,12 @@
+{
+  "id": "summary-week-2",
+  "name": "Cache Warmup",
+  "project_path": "/home/dev/projects/alpha",
+  "date_began": "2026-08-17T12:00:00Z",
+  "date_last_used": "2026-08-17T12:00:00Z",
+  "message_count": 20,
+  "messages": [
+    { "role": "user", "content": "Warm the cache on deploy", "timestamp": "2026-08-17T12:00:00Z" },
+    { "role": "assistant", "content": "Added a post-deploy hook.", "timestamp": "2026-08-17T12:00:30Z" }
+  ]
+}

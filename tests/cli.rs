@@ -15,6 +15,12 @@ fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake")
 }
 
+/// Sessions spaced a week apart at midday UTC, so that bucket counts come out
+/// the same in every plausible local offset (see `auryn_summary`).
+fn summary_fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/summary")
+}
+
 fn claude_fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude")
 }
@@ -78,6 +84,21 @@ fn auryn_copilot(args: &[&str]) -> std::process::Output {
     cmd.output().expect("failed to run auryn binary")
 }
 
+/// Runs the binary against the dated summary fixtures.
+///
+/// Bucketing happens in local time, and these tests must pass on a developer's
+/// machine as well as on UTC CI runners. Two things keep them stable: `TZ=UTC`
+/// pins the offset where the platform honors it, and the fixtures sit a week
+/// apart at midday UTC, so no plausible offset merges two of them or splits
+/// one. For the same reason the assertions below count buckets and check
+/// totals rather than matching a rendered date label.
+fn auryn_summary(args: &[&str]) -> std::process::Output {
+    let mut cmd = base_command(args);
+    cmd.env("AURYN_FAKE", "1");
+    cmd.env("AURYN_FAKE_DIR", summary_fixtures_dir());
+    cmd.output().expect("failed to run auryn binary")
+}
+
 /// Builds a base command that isolates config and points every real provider at
 /// a non-existent root, so no test ever reads the developer's real session
 /// storage. Individual helpers override a single provider's root as needed.
@@ -86,6 +107,8 @@ fn base_command(args: &[&str]) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.args(args);
     cmd.env("XDG_CONFIG_HOME", manifest.join("target/test-config-home"));
+    // Pin the local offset so date bucketing is reproducible across machines.
+    cmd.env("TZ", "UTC");
     cmd.env("AURYN_CLAUDE_DIR", manifest.join("target/test-no-claude"));
     cmd.env("AURYN_CODEX_DIR", manifest.join("target/test-no-codex"));
     cmd.env("AURYN_GEMINI_DIR", manifest.join("target/test-no-gemini"));
@@ -292,4 +315,242 @@ fn resume_without_provider_prefix_is_rejected_with_guidance() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("provider:session_id"));
+}
+
+// --- summarize ------------------------------------------------------------
+
+#[test]
+fn summarize_groups_by_day_with_a_bucket_per_session() {
+    // The fixtures sit a week apart, so each falls on its own local day.
+    let out = auryn_summary(&["summarize", "--last", "all"]);
+    assert!(out.status.success());
+    let text = stdout(&out);
+    assert!(text.contains("Work summary"), "{text}");
+    assert!(text.contains("Grouped: by day"), "{text}");
+    assert!(text.contains("Parser Refactor"), "{text}");
+    assert!(text.contains("Cache Warmup"), "{text}");
+    assert!(text.contains("Theme Build"), "{text}");
+}
+
+#[test]
+fn summarize_totals_reconcile_with_the_session_list() {
+    let listed = auryn_summary(&["list", "--json"]);
+    let sessions: serde_json::Value = serde_json::from_str(&stdout(&listed)).unwrap();
+    let session_count = sessions.as_array().unwrap().len();
+
+    let out = auryn_summary(&["summarize", "--last", "all", "--format", "json"]);
+    assert!(out.status.success());
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+
+    // Every discovered session is accounted for, including the undated one.
+    assert_eq!(report["totals"]["session_count"], session_count);
+    assert_eq!(report["totals"]["message_count"], 60);
+    assert_eq!(report["totals"]["project_count"], 2);
+
+    let bucketed: u64 = report["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["session_count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(bucketed as usize, session_count);
+}
+
+#[test]
+fn summarize_json_has_the_documented_shape() {
+    let out = auryn_summary(&[
+        "summarize",
+        "--since",
+        "2026-08-01",
+        "--until",
+        "2026-08-31",
+        "--group-by",
+        "project",
+        "--format",
+        "json",
+    ]);
+    assert!(out.status.success());
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+
+    assert_eq!(report["group_by"], "project");
+    assert_eq!(report["detail"], "sessions");
+    assert_eq!(report["range"]["since"], "2026-08-01T00:00:00Z");
+    // A named end day is inclusive, so the window runs to the start of Sep 1.
+    assert_eq!(report["range"]["until"], "2026-09-01T00:00:00Z");
+
+    let buckets = report["buckets"].as_array().unwrap();
+    assert_eq!(buckets.len(), 2);
+    // Busiest project leads: alpha has two sessions, beta has one.
+    assert_eq!(buckets[0]["key"], "/home/dev/projects/alpha");
+    assert_eq!(buckets[0]["session_count"], 2);
+    assert_eq!(buckets[1]["key"], "/home/dev/projects/beta");
+    assert_eq!(buckets[0]["sessions"][0]["provider"], "fake");
+}
+
+#[test]
+fn summarize_groups_by_project_and_provider() {
+    let by_project = stdout(&auryn_summary(&[
+        "summarize",
+        "--last",
+        "all",
+        "--group-by",
+        "project",
+    ]));
+    assert!(by_project.contains("Grouped: by project"), "{by_project}");
+    assert!(
+        by_project.contains("/home/dev/projects/alpha"),
+        "{by_project}"
+    );
+
+    let by_provider = stdout(&auryn_summary(&[
+        "summarize",
+        "--last",
+        "all",
+        "--group-by",
+        "provider",
+    ]));
+    assert!(
+        by_provider.contains("Grouped: by provider"),
+        "{by_provider}"
+    );
+    assert!(by_provider.contains("Fake"), "{by_provider}");
+}
+
+#[test]
+fn summarize_honors_a_date_range() {
+    // Only the Aug 17 and Aug 24 sessions are on or after Aug 15.
+    let out = auryn_summary(&["summarize", "--since", "2026-08-15", "--format", "json"]);
+    assert!(out.status.success());
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(report["totals"]["session_count"], 2);
+    assert_eq!(report["totals"]["message_count"], 50);
+}
+
+#[test]
+fn summarize_honors_a_project_filter() {
+    let out = auryn_summary(&[
+        "summarize",
+        "--last",
+        "all",
+        "--project",
+        "/home/dev/projects/beta",
+        "--format",
+        "json",
+    ]);
+    assert!(out.status.success());
+    let report: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(report["totals"]["session_count"], 1);
+    assert_eq!(report["totals"]["message_count"], 30);
+}
+
+#[test]
+fn summarize_detail_levels_change_the_roster() {
+    let counts = stdout(&auryn_summary(&[
+        "summarize",
+        "--last",
+        "all",
+        "--detail",
+        "counts",
+    ]));
+    assert!(!counts.contains("Parser Refactor"), "{counts}");
+
+    let full = stdout(&auryn_summary(&[
+        "summarize",
+        "--last",
+        "all",
+        "--detail",
+        "full",
+    ]));
+    assert!(full.contains("Parser Refactor"), "{full}");
+    // A gist is drawn from the preview turns.
+    assert!(full.contains("Refactor the parser"), "{full}");
+}
+
+#[test]
+fn summarize_renders_markdown() {
+    let out = auryn_summary(&["summarize", "--last", "all", "--format", "md"]);
+    assert!(out.status.success());
+    let text = stdout(&out);
+    assert!(text.starts_with("# Work summary"), "{text}");
+    assert!(text.contains("- Sessions: 4"), "{text}");
+    assert!(text.contains("**Parser Refactor**"), "{text}");
+}
+
+#[test]
+fn summarize_writes_to_a_file_with_out() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-summary-out.md");
+    let _ = std::fs::remove_file(&path);
+    let out = auryn_summary(&[
+        "summarize",
+        "--last",
+        "all",
+        "--format",
+        "md",
+        "--out",
+        path.to_str().unwrap(),
+    ]);
+    assert!(out.status.success());
+    // Nothing on stdout; the path is reported on stderr.
+    assert!(stdout(&out).is_empty());
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.starts_with("# Work summary"), "{written}");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn summarize_reports_an_empty_range_without_failing() {
+    let out = auryn_summary(&[
+        "summarize",
+        "--since",
+        "2020-01-01",
+        "--until",
+        "2020-01-31",
+    ]);
+    assert!(out.status.success());
+    let text = stdout(&out);
+    assert!(text.contains("No sessions found in this range."), "{text}");
+    // An empty result prints no totals line rather than a row of zeros.
+    assert!(!text.contains("Totals:"), "{text}");
+}
+
+#[test]
+fn summarize_rejects_an_invalid_date() {
+    let out = auryn_summary(&["summarize", "--since", "not-a-date"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("invalid date value"), "{err}");
+    // The message names the forms that would have worked.
+    assert!(err.contains("yesterday"), "{err}");
+}
+
+#[test]
+fn summarize_rejects_an_unknown_grouping() {
+    let out = auryn_summary(&["summarize", "--group-by", "sideways"]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn last_all_includes_undated_sessions_that_a_range_excludes() {
+    // A date gate cannot place an undated session, so it is excluded whenever
+    // one is active; `--last all` is how it becomes visible again.
+    let unbounded = stdout(&auryn_summary(&["summarize", "--last", "all"]));
+    assert!(unbounded.contains("(undated)"), "{unbounded}");
+
+    let ranged = stdout(&auryn_summary(&["summarize", "--since", "2026-08-01"]));
+    assert!(!ranged.contains("(undated)"), "{ranged}");
+}
+
+#[test]
+fn list_accepts_the_shared_selection_flags() {
+    let out = auryn_summary(&["list", "--since", "2026-08-15", "--json"]);
+    assert!(out.status.success());
+    let sessions: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(sessions.as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn doctor_reports_recent_activity() {
+    let out = auryn_summary(&["doctor"]);
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("active last 7 days"));
 }
