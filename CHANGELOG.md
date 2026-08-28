@@ -3,6 +3,28 @@
 All notable changes to Auryn are documented here. The format is based on Keep a
 Changelog, and this project adheres to Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+* `summarize` subcommand: group discovered sessions into a work report by day,
+  week, month, project, repository, or provider, rendered as text, Markdown, or
+  JSON, to stdout or a file. Bucketing uses local time, and a session is
+  attributed to exactly one bucket.
+* `--since`, `--until`, `--last`, `--project`, and `--provider` filters, shared
+  by `summarize`, `list`, and `filter`. Only `summarize` defaults to a window
+  (the last 7 days); `--last all` removes it.
+* TUI: `S` and `/summarize [dimension]` open a scrollable summary of the
+  sessions currently shown, honoring the active filter and triggering no rescan.
+* `doctor` reports how many sessions were active in the last 7 days.
+
+### Fixed
+
+* `summarize --group-by repo` counted each git worktree as its own repository,
+  because a worktree records `.git` as a file rather than a directory. The
+  pointer is now followed to the main repository, so a project and its
+  worktrees share one bucket.
+
 ## [v0.2.0]
 
 ### Added

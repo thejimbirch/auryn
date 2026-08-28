@@ -78,6 +78,7 @@ In the TUI:
 * P cycles the provider filter
 * R refreshes the session index
 * D toggles session details
+* S summarizes the sessions currently shown
 * `?` shows help
 * Q or Esc quits
 
@@ -92,6 +93,10 @@ auryn resume <session-id>  # resume a session by id
 auryn export <session-id>             # export a full conversation as Markdown
 auryn export <session-id> --format json
 auryn export <session-id> --out chat.md
+auryn summarize                       # summarize the last 7 days, by day
+auryn summarize --last 30d --group-by week
+auryn summarize --group-by project --last 90d
+auryn summarize --since 2026-08-01 --until 2026-08-28 --format md
 auryn doctor               # environment and discovery diagnostics
 auryn config path          # print the config file path
 auryn config print         # print the effective config
@@ -114,6 +119,19 @@ resume. Export is read-only and never writes provider state; it is the basis for
 archiving a conversation or carrying its content into a new session in another
 tool. See `docs/export.md`.
 
+## Summarize
+
+`auryn summarize` answers "what did I work on?" from the sessions Auryn already
+discovered, grouped by day, week, or month, by project or repository, or by
+provider. It is built from session metadata alone, so it reads no session files
+and sends nothing anywhere. Output is text, Markdown, or JSON, to standard
+output or a file. The same `--since`, `--until`, `--last`, `--project`, and
+`--provider` flags also filter `list` and `filter`.
+
+A summary counts sessions, messages, projects, providers, and active days. It
+does not report tokens, cost, or time worked, because the session data does not
+contain them. See `docs/summarize.md`.
+
 ## Configuration
 
 Configuration is a TOML file stored in the platform configuration directory
@@ -134,6 +152,7 @@ spawns provider commands directly, never through a shell. See `SECURITY.md` and
 * `docs/providers.md` - how each provider is discovered and resumed
 * `docs/search.md` - search and filtering behavior
 * `docs/export.md` - exporting a conversation as Markdown or JSON
+* `docs/summarize.md` - summarizing work across sessions
 * `docs/release.md` - release and packaging process
 * `docs/adr/` - architectural decision records
 

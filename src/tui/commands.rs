@@ -8,6 +8,7 @@
 //! as a quick free-text filter, matching the spec's "/ Filter" affordance.
 
 use crate::models::ProviderKind;
+use crate::summary::group::GroupBy;
 
 /// Metadata describing one slash command, used to drive the `/help` overlay.
 #[derive(Debug, Clone, Copy)]
@@ -28,6 +29,11 @@ pub const REGISTRY: &[CommandSpec] = &[
         name: "provider",
         args: "<name|all>",
         description: "Show only one provider, or all.",
+    },
+    CommandSpec {
+        name: "summarize",
+        args: "[day|week|month|project|repo|provider]",
+        description: "Summarize the sessions currently shown.",
     },
     CommandSpec {
         name: "clear",
@@ -53,6 +59,8 @@ pub enum ParsedCommand {
     Filter(String),
     /// Restrict to one provider, or clear the restriction with `None`.
     Provider(Option<ProviderKind>),
+    /// Summarize the visible sessions along the given dimension.
+    Summarize(GroupBy),
     /// Clear all filters.
     Clear,
     /// Toggle the help overlay.
@@ -85,6 +93,7 @@ pub fn parse(input: &str) -> ParsedCommand {
         "help" => ParsedCommand::Help,
         "refresh" => ParsedCommand::Refresh,
         "provider" => parse_provider(rest),
+        "summarize" | "summary" => parse_summarize(rest),
         // Unknown command: treat the full body as a quick filter query.
         _ => ParsedCommand::Filter(body.to_string()),
     }
@@ -100,6 +109,19 @@ fn parse_provider(arg: &str) -> ParsedCommand {
     match arg.parse::<ProviderKind>() {
         Ok(kind) => ParsedCommand::Provider(Some(kind)),
         Err(_) => ParsedCommand::Invalid(format!("unknown provider: {arg}")),
+    }
+}
+
+/// Parses the argument to `/summarize`. An empty argument keeps the default
+/// daily grouping; anything else must name a known dimension.
+fn parse_summarize(arg: &str) -> ParsedCommand {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        return ParsedCommand::Summarize(GroupBy::default());
+    }
+    match arg.parse::<GroupBy>() {
+        Ok(group_by) => ParsedCommand::Summarize(group_by),
+        Err(_) => ParsedCommand::Invalid(format!("unknown grouping: {arg}")),
     }
 }
 
@@ -171,10 +193,37 @@ mod tests {
     }
 
     #[test]
+    fn parses_summarize_with_and_without_a_grouping() {
+        assert_eq!(parse("/summarize"), ParsedCommand::Summarize(GroupBy::Day));
+        assert_eq!(
+            parse("/summarize week"),
+            ParsedCommand::Summarize(GroupBy::Week)
+        );
+        assert_eq!(
+            parse("/summarize project"),
+            ParsedCommand::Summarize(GroupBy::Project)
+        );
+        // `summary` is an alias, and grouping aliases carry through.
+        assert_eq!(
+            parse("/summary weekly"),
+            ParsedCommand::Summarize(GroupBy::Week)
+        );
+    }
+
+    #[test]
+    fn invalid_summarize_grouping_reports_a_message() {
+        match parse("/summarize sideways") {
+            ParsedCommand::Invalid(msg) => assert!(msg.contains("sideways")),
+            other => panic!("expected invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn registry_lists_user_facing_commands() {
         let names: Vec<_> = REGISTRY.iter().map(|c| c.name).collect();
         assert!(names.contains(&"filter"));
         assert!(names.contains(&"provider"));
         assert!(names.contains(&"help"));
+        assert!(names.contains(&"summarize"));
     }
 }

@@ -1,0 +1,12 @@
+{
+  "id": "summary-week-3",
+  "name": "Theme Build",
+  "project_path": "/home/dev/projects/beta",
+  "date_began": "2026-08-24T12:00:00Z",
+  "date_last_used": "2026-08-24T12:00:00Z",
+  "message_count": 30,
+  "messages": [
+    { "role": "user", "content": "The theme build fails on clean checkout", "timestamp": "2026-08-24T12:00:00Z" },
+    { "role": "assistant", "content": "Missing node_modules step.", "timestamp": "2026-08-24T12:00:30Z" }
+  ]
+}

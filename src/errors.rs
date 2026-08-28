@@ -34,6 +34,11 @@ pub enum AurynError {
     )]
     MalformedSessionId(String),
 
+    #[error(
+        "invalid date value '{value}'; expected a calendar date (2026-08-01), an RFC 3339 timestamp, 'today', 'yesterday', or a lookback like 7d, 2w, or 3m"
+    )]
+    InvalidDate { value: String },
+
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
